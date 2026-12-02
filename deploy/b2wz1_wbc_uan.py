@@ -428,6 +428,9 @@ class WBCUANSim2Real:
         # Policy-space order matches the working MuJoCo sim2sim:
         # legs = [FL,FR,RL,RR] hips, then thighs, then calves.
         self.default_leg = np.asarray(self.cfg["default_leg_pos_policy"], dtype=np.float32).reshape(12)
+        # Startup squat pose (policy leg order), as in b2w_locomotion.py: the
+        # legs go zero-torque -> squat -> default stand.
+        self.squat_leg = np.asarray(self.cfg["squat_leg_pos_policy"], dtype=np.float32).reshape(12)
         self.default_arm = np.asarray(self.cfg["default_arm_pos"], dtype=np.float32).reshape(6)
         self.default_gripper = float(self.cfg.get("default_gripper_pos", 0.0))
 
@@ -438,6 +441,7 @@ class WBCUANSim2Real:
         self.startup_hold_s = float(self.cfg.get("startup_hold_s", 1.0))
         self.startup_blend_s = float(self.cfg.get("startup_blend_s", 2.0))
         self.move_to_default_s = float(self.cfg.get("move_to_default_s", 3.0))
+        self.squat_transition_s = float(self.cfg.get("squat_transition_s", 2.0))
         self.z1_runtime_settle_s = float(self.cfg.get("z1_runtime_settle_s", 0.5))
 
         self.arm_q_lower = np.asarray(self.cfg["arm_q_lower"], dtype=np.float32).reshape(6)
@@ -728,7 +732,7 @@ class WBCUANSim2Real:
             self.cfg.get("arm_default_transition_s", self.move_to_default_s)
         )
         print(
-            f"[startup 1/2] moving arm to default over {duration_s:.1f}s\n"
+            f"[startup 1/3] moving arm to default over {duration_s:.1f}s\n"
             f"  arm start={np.round(arm0, 3)} -> {np.round(self.default_arm, 3)}"
         )
 
@@ -741,26 +745,27 @@ class WBCUANSim2Real:
 
         self.z1.read_state()
         arm_err = np.asarray(self.z1.q, dtype=np.float32).reshape(6) - self.default_arm
-        print(f"[startup 1/2] arm at default, max err={np.max(np.abs(arm_err)):.4f} rad")
+        print(f"[startup 1/3] arm at default, max err={np.max(np.abs(arm_err)):.4f} rad")
 
-    def _move_legs_to_default(self):
-        """Startup phase 2: B2W legs to policy default while the arm holds default."""
+    def _move_legs_to(self, target_leg: np.ndarray, duration_s: float, label: str):
+        """Ramp the B2W legs from the measured pose to target_leg while the arm holds default."""
         assert self.b2w is not None and self.z1 is not None
 
         bs0 = self.b2w.get_state()
         leg0 = bs0.leg_q_policy.astype(np.float32).copy()
+        target_leg = np.asarray(target_leg, dtype=np.float32).reshape(12)
 
-        n = max(1, int(round(self.move_to_default_s * self.control_hz)))
+        n = max(1, int(round(duration_s * self.control_hz)))
         t0 = time.perf_counter()
         print(
-            f"[startup 2/2] moving legs to default over {self.move_to_default_s:.1f}s\n"
-            f"  leg start={np.round(leg0, 3)}"
+            f"{label} moving legs over {duration_s:.1f}s\n"
+            f"  leg start={np.round(leg0, 3)} -> {np.round(target_leg, 3)}"
         )
 
         for i in range(n):
             u = (i + 1) / n
             blend = 0.5 * (1.0 - np.cos(np.pi * u))
-            leg_cmd = (1.0 - blend) * leg0 + blend * self.default_leg
+            leg_cmd = (1.0 - blend) * leg0 + blend * target_leg
             self.b2w.send(
                 leg_cmd, np.zeros(4, dtype=np.float32), use_startup_gains=True
             )
@@ -770,7 +775,16 @@ class WBCUANSim2Real:
             )
             _sleep_until(t0 + (i + 1) * self.control_dt)
 
-        print("[startup 2/2] legs at default.")
+        leg_err = self.b2w.get_state().leg_q_policy - target_leg
+        print(f"{label} legs reached target, max err={np.max(np.abs(leg_err)):.4f} rad")
+
+    def _move_legs_to_squat(self):
+        """Startup phase 2: B2W legs from zero torque to the squat pose."""
+        self._move_legs_to(self.squat_leg, self.squat_transition_s, "[startup 2/3] squat:")
+
+    def _move_legs_to_default(self):
+        """Startup phase 3: B2W legs from squat up to the policy default stand."""
+        self._move_legs_to(self.default_leg, self.move_to_default_s, "[startup 3/3] stand:")
 
     def _wait_for_a_press(
         self, prompt: str, leg_hold=None, arm_hold=None, leg_startup_gains: bool = True
@@ -815,7 +829,8 @@ class WBCUANSim2Real:
         print("[startup] A pressed.")
 
     def _move_to_default(self):
-        """A-gated staged startup: A -> arm to default, A -> legs to default."""
+        """A-gated staged startup: A -> arm to default, A -> legs to squat,
+        A -> legs to default stand, A -> RL (leg sequence as in b2w_locomotion.py)."""
         assert self.b2w is not None and self.z1 is not None
 
         self.z1.read_state()
@@ -829,8 +844,15 @@ class WBCUANSim2Real:
         self._move_arm_to_default()
 
         self._wait_for_a_press(
-            "Press A to move the LEGS to default.",
+            "Press A to move the LEGS to SQUAT.",
             leg_hold=None,
+            arm_hold=self.default_arm,
+        )
+        self._move_legs_to_squat()
+
+        self._wait_for_a_press(
+            "Holding squat. Press A to STAND the legs to default.",
+            leg_hold=self.squat_leg,
             arm_hold=self.default_arm,
         )
         self._move_legs_to_default()
@@ -1043,7 +1065,7 @@ class WBCUANSim2Real:
 
         print("\nREAL ROBOT LOW-LEVEL CONTROL WILL BE ENABLED.")
         print("Confirm B2W is supported, workspace is clear, E-stop is ready.")
-        print("Startup is gated by the remote: A -> arm, A -> legs, A -> RL.")
+        print("Startup is gated by the remote: A -> arm, A -> squat, A -> stand, A -> RL.")
 
         self._connect_hardware()
 

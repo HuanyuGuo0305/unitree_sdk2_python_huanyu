@@ -1,0 +1,455 @@
+# ======================================================================
+# B2WZ1 dynamic nonprehensile TRANSPORT (25-Hz HL) -> frozen WBC -> real robot, mocap.
+#
+#   python3 deploy/b2wz1_hl_transport_25hz_uan_mocap.py \
+#       enxa0cec819e15f \
+#       deploy/configs/b2wz1_hl_transport_25hz_uan_mocap.yaml
+#
+# Control stack (same loop shape as deploy/b2wz1_wbc_uan.py and the
+# retrieval sim2real):
+#
+#   HL transport policy 25 Hz -> 6-D EE pose residual on an operator reference
+#   frozen WBC          50 Hz -> leg / arm / wheel targets (2 per HL step)
+#   hardware           500 Hz -> zero-order hold of the WBC targets
+#
+# Derived from b2wz1_hl_transport_uan_mocap.yaml (10 Hz); only the items the
+# training env changed since 2026-11-20 differ. Source of truth for every HL
+# quantity below (synchronized 2026-12-02, 25-Hz policy):
+#   IsaacLab_huanyu/.../direct/b2wz1_hl_transport_UAN/b2wz1_hl_env.py
+#     run 2026-11-30_15-46-51_single_beta_6d_four_pose_pos_rate_0p1
+#   unitree_mujoco/simulate_python/configs/b2wz1_hl_transport_uan_25hz.yaml
+#   unitree_mujoco/simulate_python/deploy_mujoco/b2wz1_hl_transport_uan_25hz.py
+#
+# UAN is SIMULATION-ONLY and is never loaded here (see the retrieval YAML).
+# For provenance only: the transport HL + WBC were trained over the frozen UAN
+#   model_4000_inference.pt  sha256 db53ac18f9834d8a70f0fb37d068ce4f84607da2628d57181f0dcb299ca4c4eb
+# and the real Z1 runs the firmware PD that UAN was fitted against.
+#
+# Every key marked [REQUIRED SETUP] is a hardware fact this repository does
+# not know. The script REFUSES TO START until each one is filled in.
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# ONNX policies (paths only; no checksum check).
+#
+# high: exported_policies/b2wz1_hl_transport_uan/high_policy_25hz.onnx
+#       sha256 42e45eb3049f0e6dce03a72dff17be99a75fafcf6560b6261b3b432b9cf64e68
+#       == unitree_mujoco/exported_policy/b2wz1_hl_transport_uan/high_policy_25hz.onnx
+#       == Isaac run 2026-11-30_15-46-51 (<run>/exported/policy.onnx)
+#       219 -> 6, observation normalizer and Beta-mean -> 2u-1 inside the
+#       graph: the output is already in (-1, 1); the script only applies the
+#       training clamp. Any 10-Hz (192-D) checkpoint fails the shape check.
+#
+# low:  the frozen WBC THAT RUN WAS TRAINED ON (ll_load_run
+#       2026-10-27_12-47-31_uan_model_4000_multipose20260907),
+#       sha256 6b5aa5de8a438c07062ab5d9acd8e9d562ccb7a72f32aad72912f7707139a517,
+#       byte-identical to the sim2sim low_policy.onnx (unchanged by the
+#       25-Hz HL env update).
+#
+#   NOT policy_wbc_uan_3.onnx (3b7874b7...), which is the 2026-09-07 WBC
+#   validated by deploy/b2wz1_wbc_uan.py and retrieval.
+# ----------------------------------------------------------------------
+high_policy_path: "exported_policies/b2wz1_hl_transport_uan/high_policy_25hz.onnx"
+low_policy_path: "exported_policies/b2wz1_hl_transport_uan/low_policy.onnx"
+
+# ----------------------------------------------------------------------
+# Timing / policy layout (sim2sim: 250 Hz phys -> 50 Hz WBC -> 25 Hz HL)
+# ----------------------------------------------------------------------
+control_dt: 0.02
+ll_steps_per_hl_step: 2
+hardware_command_hz: 500.0
+
+ll_history_length: 5
+ll_obs_dim_per_step: 80
+ll_obs_dim: 400
+ll_action_dim: 22
+
+# 73-D/frame, 3 frames FEATURE-MAJOR = 219-D; 6-D residual action.
+# Frame = the 64 terms of the 10-Hz policy + measured gripperStator position
+# (3) and local +X/+Y axes (6) in base_link (Z1 FK; no mocap / IMU).
+hl_history_length: 3
+hl_obs_dim_per_step: 73
+hl_obs_dim: 219
+hl_action_dim: 6
+
+# ----------------------------------------------------------------------
+# Startup sequence (values from the retrieval sim2real)
+# ----------------------------------------------------------------------
+arm_default_transition_s: 4.0
+squat_transition_s: 2.0
+default_transition_s: 2.0
+z1_runtime_settle_s: 0.0
+
+# ----------------------------------------------------------------------
+# Robot defaults, POLICY order (identical to retrieval and to the sim2sim
+# default_joint_pos re-ordered).
+# ----------------------------------------------------------------------
+squat_b2w_pos_policy: [
+   0.1,  -0.1,   0.1,  -0.1,
+   1.57,  1.57,  1.57,  1.57,
+  -2.65, -2.65, -2.65, -2.65,
+   0.0,   0.0,   0.0,   0.0
+]
+default_b2w_pos_policy: [
+   0.1, -0.1,  0.1, -0.1,
+   0.8,  0.8,  1.0,  1.0,
+  -1.5, -1.5, -1.5, -1.5,
+   0.0,  0.0,  0.0,  0.0
+]
+default_joint_pos_policy: [
+   0.1, -0.1,  0.1, -0.1,
+   0.8,  0.8,  1.0,  1.0,
+  -1.5, -1.5, -1.5, -1.5,
+   0.0,  1.48, -1.0, -0.54, 0.0, 1.57
+]
+default_arm_pos: [0.0, 1.48, -1.0, -0.54, 0.0, 1.57]
+
+# Transport has NO gripper action: the gripper is held at the training
+# position for the whole run, startup included (sim2sim gripper_hold_pos).
+# TRAINING coordinates: closed = 0, open = -pi/2.
+default_gripper_pos: 0.0
+gripper_hold_pos: 0.0
+
+# B2W gains, policy order (retrieval / WBC sim2real values).
+kps_rl: [
+  200.0, 200.0, 200.0, 200.0,
+  200.0, 200.0, 200.0, 200.0,
+  300.0, 300.0, 300.0, 300.0,
+    0.0,   0.0,   0.0,   0.0
+]
+kds_rl: [
+   8.0,  8.0,  8.0,  8.0,
+   8.0,  8.0,  8.0,  8.0,
+  12.0, 12.0, 12.0, 12.0,
+  10.0, 10.0, 10.0, 10.0
+]
+kps_pd: [
+  500.0, 500.0, 500.0, 500.0,
+  500.0, 500.0, 500.0, 500.0,
+  500.0, 500.0, 500.0, 500.0,
+    0.0,   0.0,   0.0,   0.0
+]
+kds_pd: [
+  10.0, 10.0, 10.0, 10.0,
+  10.0, 10.0, 10.0, 10.0,
+  10.0, 10.0, 10.0, 10.0,
+  10.0, 10.0, 10.0, 10.0
+]
+
+# WBC JointPositionAction decoding (no blend, no rate limiter).
+leg_action_scale: 0.25
+arm_action_scale: [0.10, 0.10, 0.10, 0.10, 0.10, 0.10]
+wheel_action_scale: 4.0
+
+# Live Z1 SDK hard range: a WBC target outside it is a FAULT, not a clamp.
+arm_q_lower: [-2.6180, 0.0, -2.8856, -1.5184, -1.3439, -2.7925]
+arm_q_upper: [ 2.6180, 2.8798, 0.0,  1.5184,  1.3439,  2.7925]
+
+# ----------------------------------------------------------------------
+# Transport HL semantics -- copied verbatim from the sim2sim YAML.
+#
+#   kp0_cmd = clip(kp0_ref + a[0:3] * ee_pos_action_residual_scale, kp0 ranges)
+#   rot_cmd = clip(rot_ref + a[3:6] * ee_rot_action_residual_scale, rot ranges)
+#   rot = [yaw, pitch, roll], fed to the training keypoint adapter.
+#   base_command = base reference (NO learned base residual).
+# ----------------------------------------------------------------------
+ground_z: 0.0
+ee_kp_dx: 0.30
+ee_kp_dz: 0.30
+
+base_cmd_scale: [0.6, 0.6, 0.6]
+kp0_x_range: [0.40, 0.90]
+kp0_y_range: [-0.40, 0.40]
+kp0_z_range: [0.10, 1.20]
+ee_yaw_range: [-1.0471975511965976, 1.0471975511965976]
+ee_pitch_range: [-0.7853981633974483, 0.7853981633974483]
+ee_roll_range: [0.7853981633974483, 2.356194490192345]
+
+ee_pos_action_residual_scale: [0.10, 0.10, 0.10]
+ee_rot_action_residual_scale: [0.7853981633974483, 0.7853981633974483, 0.7853981633974483]
+
+# Task references. Training samples HIGH/LOW/LEFT/RIGHT; on the robot the
+# OPERATOR selects them (D-pad: up=HIGH, down=LOW, left=LEFT, right=RIGHT).
+# There is NO settle: the residual is active from the first HL step.
+#
+# HIGH (position AND [yaw, pitch, roll], PLB) = the gripperStator pose of the
+# training RESET state (default joints, base at [0, 0, 0.6017], level), i.e.
+# Isaac _measure_ee_kp0_plb/_ypr_plb before any physics step. Base pose and
+# joints are not randomized at reset, so this is one constant for every
+# episode. Values = float32 of the MuJoCo TransportSim2Sim.reset() measurement
+# (bit-exact; seed-independent). Its orientation is the EE orientation
+# reference of the whole run (all four targets).
+training_high_kp0: [0.5478449463844299, -1.7694179124091187e-19, 1.1165549755096436]
+training_high_ypr: [-3.475701264565128e-18, 0.05999999865889549, 1.5700000524520874]
+# "training" (default): use the constant above -> the policy sees exactly the
+#             HIGH reference it was trained with; the WBC starts with the
+#             small EE error between the standing robot and the reset pose,
+#             as in training.
+# "measured": use the live EE pose at enable (FK + IMU + mocap base height),
+#             as the pre-2026-11-20 deployment did.
+high_pose_source: "training"
+# READY gate: the live EE pose (default arm, standing) must be within this of
+# the training HIGH, otherwise A does not enable the policy. Catches a wrong
+# arm pose, base height or FK before the policy runs.
+high_pose_max_deviation_m: 0.05
+high_pose_max_deviation_deg: 8.0
+# Training resamples the EE target every U(4,5) s. The lower bound is enforced
+# as the minimum time between operator target switches, so no transition is
+# ever requested more often than the policy saw. Rounded at the 25-Hz HL step
+# exactly as sim2sim: min hold 100, fast transition 38, LOW transition 50 steps.
+ee_ref_resample_time_range_s: [4.0, 5.0]
+ee_fast_transition_time_s: 1.5
+ee_low_transition_time_s: 2.0
+# PLB kp0 targets HIGH, LOW, LEFT, RIGHT. Entry 0 is only a placeholder:
+# HIGH is replaced by training_high_kp0 (or the measured pose).
+canonical_ee_positions: [
+  [0.547845, 0.00, 1.116555],
+  [0.75,     0.00, 0.35],
+  [0.50,     0.30, 0.80],
+  [0.50,    -0.30, 0.80]
+]
+
+# Training base reference range. The operator command is clipped to it.
+base_ref_ranges: [
+  [-0.6, 0.6],
+  [-0.6, 0.6],
+  [-0.6, 0.6]
+]
+
+# Operator base reference from the sticks, mapping and deadband of
+# deploy/b2wz1_wbc_uan.py: ly -> vx, -lx -> vy, -rx -> wz.
+# Read once per HL step (the sim2sim changes the base reference only at HL
+# boundaries). Start low for the first supervised runs; max is base_ref_ranges.
+command_scale: [0.6, 0.6, 0.6]
+command_deadband_lin: 0.2
+command_deadband_ang: 0.2
+
+# ----------------------------------------------------------------------
+# Disk / puck: TRAINING geometry (sim2sim YAML + b2wz1_disk.xml).
+#
+# Training disk frame D (also what Z1 FK reproduces):
+#   disk centre = gripperStator + R_stator @ disk_center_offset_gripper
+#                 (geometric centre, MID-THICKNESS, 2 mm below the top face)
+#   disk axes   = R_stator @ disk_{x,y,z}_axis_gripper
+#                 +X_D = stator +X (along the gripper, towards the fingertips)
+#                 +Z_D = stator +Y (disk normal, towards the puck)
+#                 +Y_D = Z_D x X_D
+#                 At the DEFAULT arm pose: X_D ~ robot forward, Y_D ~ left,
+#                 Z_D ~ up (to 3.4 deg).
+#   puck_D      = R_D^T (puck_base - disk_centre_base)
+#
+# D is ALWAYS Z1 FK of the gripperStator + the training mount above; there
+# is no Motive disk asset. puck_D is NOT an actor input (the no-settle policy
+# observes the puck in the base frame, see the OptiTrack section). It drives
+# the contact proxy (puck drop) and the start gate only.
+# ----------------------------------------------------------------------
+disk_center_offset_gripper: [0.100, 0.045, 0.0]
+disk_x_axis_gripper: [1.0, 0.0, 0.0]
+disk_y_axis_gripper: [0.0, 0.0, -1.0]
+disk_z_axis_gripper: [0.0, 1.0, 0.0]
+disk_thickness: 0.004
+disk_radius: 0.100
+
+# REAL puck size (measured). The 25-Hz policy is trained over a randomized
+# puck geometry (Isaac: per env at startup, nominal r=0.05 / h=0.07); the
+# script refuses to start unless the real puck lies inside these ranges.
+puck_radius: 0.05
+puck_height: 0.08
+training_puck_radius_range: [0.04, 0.06]
+training_puck_height_range: [0.06, 0.08]
+
+# Start gate and contact proxy (disk frame D):
+#   start:   |x_D|,|y_D| <= puck_start_xy_limit_m,
+#            |z_D - (rest + clearance)| <= obs_noise
+#   contact: rho_D <= disk_radius and |z_D - rest| <= obs_noise
+#   rest   = disk_thickness/2 + puck_height/2 = 0.042 m
+# Training spawns the puck centre area-uniform within 0.02 m (radial) of the
+# disk centre, axis tilted <= 3 deg (+0.01 m obs noise = 0.03 m). The start
+# gate (a box) is deliberately WIDER than that: a puck 3-5 cm off-centre is a
+# start position the policy never saw.
+puck_start_xy_limit_m: 0.05
+puck_spawn_clearance: 0.0005
+puck_obs_noise_m: 0.01
+
+# Training termination: puck/disk contact lost for this many consecutive
+# HL steps (13 x 0.04 s = 0.52 s) -> puck_drop. On the robot this is LOG ONLY
+# (the CSV no_contact_steps); it does NOT trigger damping protection.
+puck_drop_no_contact_steps: 13
+
+# ----------------------------------------------------------------------
+# [REQUIRED SETUP] Operator-confirmed hardware facts. The script refuses to
+# start while any of these is null/false.
+# (The Motive puck asset below is required setup as well.)
+# ----------------------------------------------------------------------
+# true once the real puck is measured to be a cylinder of puck_radius x
+# puck_height (+/- 2 mm). puck_height = 0.08 is the UPPER edge of the
+# training height range: re-measure before the first run.
+puck_geometry_verified: true
+# true once the printed disk is measured to sit on the gripperStator exactly
+# as disk_center_offset_gripper / disk_*_axis_gripper say (URDF mount
+# xyz=[0.100, 0.043, 0.0], rpy=[-pi/2, 0, 0], 200-mm rimless disk).
+disk_mount_verified: true
+
+# ----------------------------------------------------------------------
+# Z1 SDK / adapter (retrieval sim2real values)
+# ----------------------------------------------------------------------
+z1_sdk_lib: "/home/huanyuguo/Workspace_huanyu/z1_sdk_huanyu/lib"
+z1_has_gripper: true
+z1_fk_ee_index: 5
+
+arm_base_offset_pos: [0.19, 0.0, 0.1027]
+arm_base_offset_rpy: [0.0, 0.0, 0.0]
+z1_fk_to_policy_ee_pos: [0.051, 0.0, 0.0]
+z1_fk_to_policy_ee_rpy: [0.0, 0.0, 0.0]
+
+arm_kps_startup: [20.0, 30.0, 30.0, 20.0, 15.0, 10.0]
+arm_kds_startup: [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0]
+
+# Firmware gains * 25.6 / * 0.0128 must equal the training PD. Audited.
+arm_kps_runtime: [2.5, 4.5, 2.5, 2.5, 2.5, 2.5]
+arm_kds_runtime: [234.375, 312.5, 234.375, 234.375, 234.375, 234.375]
+z1_kp_protocol_scale: 25.6
+z1_kd_protocol_scale: 0.0128
+arm_kp_training: [64.0, 115.2, 64.0, 64.0, 64.0, 64.0]
+arm_kd_training: [3.0, 4.0, 3.0, 3.0, 3.0, 3.0]
+z1_arm_runtime_mode: "position_pd"
+
+z1_gripper_runtime_mode: "position_pd"
+# Transport never moves the gripper and no observation contains it: it only
+# has to STAY CLOSED. SDK default firmware gripper gains (8x stiffer than the
+# retrieval 2.5 / 1500, which let the jaw sag open when the arm swings to
+# DEFAULT). Used for startup, READY-WAIT and the policy run.
+z1_gripper_kp: 20.0
+z1_gripper_kd: 2000
+z1_gripper_travel_margin_rad: 0.0
+z1_gripper_q_offset: 0.02367
+z1_gripper_dcmotor_kp: 76.8
+z1_gripper_dcmotor_kd: 4.0
+z1_gripper_dcmotor_effort_limit: 30.0
+z1_gripper_dcmotor_saturation_effort: 30.0
+z1_gripper_dcmotor_velocity_limit: 2.0
+
+z1_debug_print: true
+
+# ----------------------------------------------------------------------
+# OptiTrack (NatNet). Network + robot body reused from the validated
+# retrieval config. Transport rigid bodies:
+#   body: the B2 (base_link pose -> base height / PLB; FK cross-check) AND,
+#         with the puck, the ACTOR input
+#             puck_center_base = R_root^T (puck_W - p_root)
+#         (full roll/pitch/yaw of the B2 asset; both from ONE NatNet frame).
+#         Its pivot/axes calibration therefore enters the observation
+#         directly: ~1 deg of axis error = ~1.5 cm at the puck.
+#   puck: the transported puck (pivot = puck centre)
+# (No disk asset: the disk frame D comes from Z1 FK.)
+# As in retrieval, every pivot is placed IN MOTIVE; *_offset_local stays
+# [0, 0, 0] unless you deliberately add a constant pivot correction here.
+# ----------------------------------------------------------------------
+mocap_local_ip: "192.168.0.17"
+mocap_server_ip: "192.168.0.118"
+mocap_join_multicast: true
+mocap_multicast_group: "239.255.42.99"
+mocap_data_port: 1511
+mocap_command_port: 1510
+mocap_up_axis: "auto"
+mocap_timeout_s: 10.0
+
+mocap_body_name: "B2"
+mocap_body_id: 9
+mocap_body_offset_local: [0.0, 0.0, 0.0]
+mocap_body_max_age_s: 0.25
+
+# [REQUIRED SETUP] Motive asset of the puck: a name and/or a streaming id.
+# Pivot = puck GEOMETRIC CENTRE (40 mm above the bottom face); orientation
+# is not used.
+mocap_puck_name: "puck"
+mocap_puck_id: 18
+mocap_puck_offset_local: [0.0, 0.0, 0.0]
+# One HL period (0.04 s at 25 Hz): the actor never sees a puck older than the
+# step it acts on. The script refuses values above one HL period.
+mocap_puck_max_age_s: 0.04
+
+# Root frame == base_link, as in the validated retrieval setup.
+mocap_root_frame_is_base_link: true
+mocap_root_offset_path: null
+
+perception_status_print_s: 1.0
+
+# READY gate: tilt between the mocap B2 orientation (rotates puck_base) and
+# the IMU (projected gravity) [deg]. null disables the gate.
+mocap_imu_max_tilt_deg: 3.0
+
+# ----------------------------------------------------------------------
+# Damping protection + manual leg recovery (retrieval values)
+# ----------------------------------------------------------------------
+damping_kd_b2w: 150.0
+damping_kd_wheel: 10.0
+damping_kp_z1: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+damping_kd_z1: [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0]
+damping_print_period: 100
+
+damping_leg_recovery_enabled: true
+damping_recover_leg_duration_s: 4.0
+damping_recover_leg_tolerance_rad: 0.15
+damping_recover_leg_target: [
+   0.1,  -0.1,   0.1,  -0.1,
+   1.57,  1.57,  1.57,  1.57,
+  -2.65, -2.65, -2.65, -2.65
+]
+
+# ----------------------------------------------------------------------
+# Logging / debug
+# ----------------------------------------------------------------------
+debug_print_period_steps: 50
+# One CSV row per HL step (refs, raw / clamped / executed action, commands,
+# puck_base, puck_D (FK disk), contact proxy, mocap ages + frame numbers, IMU-mocap
+# tilt, measured EE pose, inference ms). Directory relative to repo root.
+hl_log_enabled: true
+hl_log_dir: "Log/transport_25hz"
+
+# ----------------------------------------------------------------------
+# MuJoCo debug visualizer (kinematic replay, no physics; retrieval pattern).
+# Scene = the sim2sim transport MJCF (xml_path of
+# unitree_mujoco_huanyu/simulate_python/configs/b2wz1_hl_transport_uan.yaml).
+#   robot           mocap root pose + joint encoders (disk mesh = Z1 FK)
+#   orange puck     the MuJoCo puck body placed at the MOCAP puck pose
+#   translucent disc + triad   FK disk frame D; cyan before enable,
+#                              green/red = contact proxy on/off while running
+#   magenta sphere  EE kp0 reference; red sphere + red/blue axes = EE command
+#   dots            Motive pivots (white B2) + markers
+#   see-through puck + yellow sphere + RGB axes   puck centre and axes (mocap)
+# The window stays live through startup, READY-WAIT and damping protection.
+# ----------------------------------------------------------------------
+visualizer_enabled: true
+visualizer_xml_path: "/home/huanyuguo/Workspace_huanyu/unitree_mujoco_huanyu/unitree_robots/b2wz1/b2wz1_disk_puck.xml"
+visualizer_update_hz: 30.0
+# The scene MJCF has its own floor and light.
+visualizer_show_floor: false
+visualizer_show_light: false
+visualizer_ee_target_sphere_radius: 0.025
+visualizer_ee_target_axis_len: 0.20
+visualizer_ee_target_axis_radius: 0.008
+visualizer_ee_ref_radius: 0.03
+visualizer_show_world_origin: true
+visualizer_world_origin_axis_len: 0.4
+visualizer_camera_follow: true
+visualizer_camera_follow_smoothing: 0.15
+visualizer_show_mocap_pivots: true
+# Puck: rendered see-through, with its CENTRE (yellow sphere = Motive puck
+# pivot) and AXES (red/green/blue = X/Y/Z of the Motive puck asset).
+# Axes longer than the puck radius (0.05) / half-height (0.04) stick out.
+visualizer_puck_alpha: 0.45
+visualizer_show_puck_frame: true
+visualizer_puck_frame_axis_len: 0.09
+visualizer_puck_frame_axis_radius: 0.003
+visualizer_puck_center_radius: 0.008
+visualizer_mocap_pivot_radius: 0.012
+# Needs Motive > Data Streaming > Labeled / Unlabeled Markers.
+visualizer_show_all_markers: true
+visualizer_marker_radius: 0.008
+visualizer_show_root_frame: true
+visualizer_root_frame_axis_len: 0.25
+visualizer_root_frame_axis_radius: 0.008
+visualizer_monitor_enabled: true
+visualizer_monitor_hz: 30.0
+visualizer_monitor_takeover_s: 0.25

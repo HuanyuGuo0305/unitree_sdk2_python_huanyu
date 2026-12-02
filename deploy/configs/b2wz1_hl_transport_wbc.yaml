@@ -1,0 +1,240 @@
+# ======================================================================
+# B2WZ1 transport WBC ONLY (no high-level policy) -> real robot.
+#
+#   python3 deploy/b2wz1_hl_transport_wbc.py \
+#       enxa0cec819e15f \
+#       deploy/configs/b2wz1_hl_transport_wbc.yaml
+#   (add --dry-run to check this file, the ONNX and the Z1 gains offline)
+#
+# The frozen transport WBC tracks
+#   base velocity : sticks (ly -> vx, -lx -> vy, -rx -> wz), clipped to
+#                   base_ref_ranges
+#   EE pose       : D-pad up/down/left/right = HIGH/LOW/LEFT/RIGHT canonical
+#                   transport poses; min-jerk position transitions, the
+#                   training HIGH orientation for all four.
+# = the WBC command of the transport HL stack with a ZERO HL residual.
+#
+#   EE / base references  ee_reference_rate_hz (below)
+#   frozen WBC            50 Hz -> leg / arm / wheel targets
+#   hardware             500 Hz -> zero-order hold of the WBC targets
+#
+# No mocap: the WBC observation is proprioceptive. No HL policy, no puck.
+# The robot hardware (disk mount, gains, Z1 adapter) is that of
+# b2wz1_hl_transport_25hz_uan_mocap.yaml; only the HL / mocap / puck /
+# visualizer sections are absent.
+#
+# UAN is SIMULATION-ONLY and is never loaded here.
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# Frozen transport WBC: ll_load_run 2026-10-27_12-47-31_uan_model_4000_multipose20260907
+#   sha256 6b5aa5de8a438c07062ab5d9acd8e9d562ccb7a72f32aad72912f7707139a517
+#   == unitree_mujoco/exported_policy/b2wz1_hl_transport_uan/low_policy.onnx,
+#   the WBC under both the 10-Hz and the 25-Hz transport HL policies.
+# ----------------------------------------------------------------------
+low_policy_path: "exported_policies/b2wz1_hl_transport_uan/low_policy.onnx"
+
+# ----------------------------------------------------------------------
+# Timing / WBC layout
+# ----------------------------------------------------------------------
+control_dt: 0.02
+hardware_command_hz: 500.0
+# Rate at which the base command (sticks) and the EE reference advance; must
+# divide 50 Hz. 50 = smoothest command. 25 (or 10) reproduces EXACTLY the
+# zero-residual command of the 25-Hz (10-Hz) HL deployment, staircase included.
+ee_reference_rate_hz: 50.0
+
+ll_history_length: 5
+ll_obs_dim_per_step: 80
+ll_obs_dim: 400
+ll_action_dim: 22
+
+# ----------------------------------------------------------------------
+# Startup sequence (transport values)
+# ----------------------------------------------------------------------
+arm_default_transition_s: 4.0
+squat_transition_s: 2.0
+default_transition_s: 2.0
+z1_runtime_settle_s: 0.0
+
+# ----------------------------------------------------------------------
+# Robot defaults, POLICY order (identical to the transport sim2real).
+# ----------------------------------------------------------------------
+squat_b2w_pos_policy: [
+   0.1,  -0.1,   0.1,  -0.1,
+   1.57,  1.57,  1.57,  1.57,
+  -2.65, -2.65, -2.65, -2.65,
+   0.0,   0.0,   0.0,   0.0
+]
+default_b2w_pos_policy: [
+   0.1, -0.1,  0.1, -0.1,
+   0.8,  0.8,  1.0,  1.0,
+  -1.5, -1.5, -1.5, -1.5,
+   0.0,  0.0,  0.0,  0.0
+]
+default_joint_pos_policy: [
+   0.1, -0.1,  0.1, -0.1,
+   0.8,  0.8,  1.0,  1.0,
+  -1.5, -1.5, -1.5, -1.5,
+   0.0,  1.48, -1.0, -0.54, 0.0, 1.57
+]
+default_arm_pos: [0.0, 1.48, -1.0, -0.54, 0.0, 1.57]
+
+# The gripper is held at the training position for the whole run.
+# TRAINING coordinates: closed = 0, open = -pi/2.
+default_gripper_pos: 0.0
+gripper_hold_pos: 0.0
+
+# B2W gains, policy order.
+kps_rl: [
+  200.0, 200.0, 200.0, 200.0,
+  200.0, 200.0, 200.0, 200.0,
+  300.0, 300.0, 300.0, 300.0,
+    0.0,   0.0,   0.0,   0.0
+]
+kds_rl: [
+   8.0,  8.0,  8.0,  8.0,
+   8.0,  8.0,  8.0,  8.0,
+  12.0, 12.0, 12.0, 12.0,
+  10.0, 10.0, 10.0, 10.0
+]
+kps_pd: [
+  500.0, 500.0, 500.0, 500.0,
+  500.0, 500.0, 500.0, 500.0,
+  500.0, 500.0, 500.0, 500.0,
+    0.0,   0.0,   0.0,   0.0
+]
+kds_pd: [
+  10.0, 10.0, 10.0, 10.0,
+  10.0, 10.0, 10.0, 10.0,
+  10.0, 10.0, 10.0, 10.0,
+  10.0, 10.0, 10.0, 10.0
+]
+
+# WBC JointPositionAction decoding (no blend, no rate limiter).
+leg_action_scale: 0.25
+arm_action_scale: [0.10, 0.10, 0.10, 0.10, 0.10, 0.10]
+wheel_action_scale: 4.0
+
+# Live Z1 SDK hard range: a WBC target outside it is a FAULT, not a clamp.
+arm_q_lower: [-2.6180, 0.0, -2.8856, -1.5184, -1.3439, -2.7925]
+arm_q_upper: [ 2.6180, 2.8798, 0.0,  1.5184,  1.3439,  2.7925]
+
+# ----------------------------------------------------------------------
+# EE command (transport sim2sim / training values)
+# ----------------------------------------------------------------------
+ground_z: 0.0
+ee_kp_dx: 0.30
+ee_kp_dz: 0.30
+
+kp0_x_range: [0.40, 0.90]
+kp0_y_range: [-0.40, 0.40]
+kp0_z_range: [0.10, 1.20]
+ee_yaw_range: [-1.0471975511965976, 1.0471975511965976]
+ee_pitch_range: [-0.7853981633974483, 0.7853981633974483]
+ee_roll_range: [0.7853981633974483, 2.356194490192345]
+
+# HIGH (position AND [yaw, pitch, roll], PLB) = gripperStator pose of the
+# transport training reset state (default joints, base at [0, 0, 0.6017],
+# level); float32 of the MuJoCo reset measurement, identical in the 10-Hz and
+# 25-Hz sim2sim. Its orientation is the EE orientation of all four targets.
+training_high_kp0: [0.5478449463844299, -1.7694179124091187e-19, 1.1165549755096436]
+training_high_ypr: [-3.475701264565128e-18, 0.05999999865889549, 1.5700000524520874]
+
+# PLB kp0 targets HIGH, LOW, LEFT, RIGHT. Entry 0 is only a placeholder:
+# HIGH is training_high_kp0.
+canonical_ee_positions: [
+  [0.547845, 0.00, 1.116555],
+  [0.75,     0.00, 0.35],
+  [0.50,     0.30, 0.80],
+  [0.50,    -0.30, 0.80]
+]
+# Training minimum-jerk transition times (HIGH/LEFT/RIGHT, LOW).
+ee_fast_transition_time_s: 1.5
+ee_low_transition_time_s: 2.0
+# D-pad presses closer together than this are rejected. Must be >= the
+# longest transition. The HL training holds each target >= 4.0 s; use 4.0
+# to reproduce that exactly.
+ee_min_switch_interval_s: 2.0
+
+# ----------------------------------------------------------------------
+# Base velocity command (frozen-WBC bound base_cmd_scale; transport
+# training range base_ref_ranges; stick mapping of b2wz1_wbc_uan.py).
+# ----------------------------------------------------------------------
+base_cmd_scale: [0.6, 0.6, 0.6]
+base_ref_ranges: [
+  [-0.6, 0.6],
+  [-0.6, 0.6],
+  [-0.6, 0.6]
+]
+command_scale: [0.6, 0.6, 0.6]
+command_deadband_lin: 0.2
+command_deadband_ang: 0.2
+
+# ----------------------------------------------------------------------
+# Z1 SDK / adapter (transport values; the mount offsets reproduce the MuJoCo
+# gripperStator pose and are used here only for the logged FK EE pose)
+# ----------------------------------------------------------------------
+z1_sdk_lib: "/home/huanyuguo/Workspace_huanyu/z1_sdk_huanyu/lib"
+z1_has_gripper: true
+z1_fk_ee_index: 5
+
+arm_base_offset_pos: [0.19, 0.0, 0.1027]
+arm_base_offset_rpy: [0.0, 0.0, 0.0]
+z1_fk_to_policy_ee_pos: [0.051, 0.0, 0.0]
+z1_fk_to_policy_ee_rpy: [0.0, 0.0, 0.0]
+
+arm_kps_startup: [20.0, 30.0, 30.0, 20.0, 15.0, 10.0]
+arm_kds_startup: [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0]
+
+# Firmware gains * 25.6 / * 0.0128 must equal the training PD. Audited.
+arm_kps_runtime: [2.5, 4.5, 2.5, 2.5, 2.5, 2.5]
+arm_kds_runtime: [234.375, 312.5, 234.375, 234.375, 234.375, 234.375]
+z1_kp_protocol_scale: 25.6
+z1_kd_protocol_scale: 0.0128
+arm_kp_training: [64.0, 115.2, 64.0, 64.0, 64.0, 64.0]
+arm_kd_training: [3.0, 4.0, 3.0, 3.0, 3.0, 3.0]
+z1_arm_runtime_mode: "position_pd"
+
+# Gripper only has to STAY CLOSED (transport values).
+z1_gripper_runtime_mode: "position_pd"
+z1_gripper_kp: 20.0
+z1_gripper_kd: 2000
+z1_gripper_travel_margin_rad: 0.0
+z1_gripper_q_offset: 0.02367
+z1_gripper_dcmotor_kp: 76.8
+z1_gripper_dcmotor_kd: 4.0
+z1_gripper_dcmotor_effort_limit: 30.0
+z1_gripper_dcmotor_saturation_effort: 30.0
+z1_gripper_dcmotor_velocity_limit: 2.0
+
+z1_debug_print: true
+
+# ----------------------------------------------------------------------
+# Damping protection + manual leg recovery (transport values)
+# ----------------------------------------------------------------------
+damping_kd_b2w: 150.0
+damping_kd_wheel: 10.0
+damping_kp_z1: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+damping_kd_z1: [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0]
+damping_print_period: 100
+
+damping_leg_recovery_enabled: true
+damping_recover_leg_duration_s: 4.0
+damping_recover_leg_tolerance_rad: 0.15
+damping_recover_leg_target: [
+   0.1,  -0.1,   0.1,  -0.1,
+   1.57,  1.57,  1.57,  1.57,
+  -2.65, -2.65, -2.65, -2.65
+]
+
+# ----------------------------------------------------------------------
+# Logging / debug
+# ----------------------------------------------------------------------
+debug_print_period_steps: 50
+status_print_s: 1.0
+# One CSV row per WBC step (50 Hz): commands, EE reference + 9-D command,
+# gripperStator FK in base_link, IMU, wheel velocity/command, arm q/target,
+# inference ms. Directory relative to the repo root.
+log_enabled: true
+log_dir: "Log/transport_wbc"

@@ -28,10 +28,18 @@ report_period_s: 1.0
 startup_hold_s: 1.0
 startup_blend_s: 2.0
 # Startup is staged: arm to default first (arm_default_transition_s),
-# then legs to default (move_to_default_s).
+# then legs zero-torque -> squat (squat_transition_s), then squat -> default
+# stand (move_to_default_s), as in b2w_locomotion.py.
 arm_default_transition_s: 4.0
+squat_transition_s: 2.0
 move_to_default_s: 3.0
 z1_runtime_settle_s: 0.5
+
+# Startup squat pose, same policy leg order (from b2w_locomotion.yaml).
+squat_leg_pos_policy:
+  [0.10, -0.10, 0.10, -0.10,
+   1.57,  1.57, 1.57,  1.57,
+  -2.65, -2.65, -2.65, -2.65]
 
 history_length: 5
 obs_dim_per_step: 80

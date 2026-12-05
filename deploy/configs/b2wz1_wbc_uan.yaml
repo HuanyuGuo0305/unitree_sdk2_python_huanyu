@@ -155,7 +155,7 @@ control_dt: 0.002
 z1_control_dt: 0.002
 
 # B2W-mounted arm transform used by the existing Z1 adapter stack.
-arm_base_offset_pos: [0.10, 0.0, 0.12]
+arm_base_offset_pos: [0.19, 0.0, 0.1027]
 arm_base_offset_rpy: [0.0, 0.0, 0.0]
 z1_fk_to_policy_ee_pos: [0.051, 0.0, 0.0]
 z1_fk_to_policy_ee_rpy: [0.0, 0.0, 0.0]

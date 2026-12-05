@@ -1,0 +1,140 @@
+# Offline real-camera handwriting overlay: deploy/render_writing_overlay.py
+#
+#   inspect : python3 deploy/render_writing_overlay.py --inspect-log <trial_log.npz>
+#   align   : ... --video <cam.mp4> --log <trial_log.npz> --calibrate
+#   preview : ... --video <cam.mp4> --log <trial_log.npz> --alignment <camera_alignment.json> --preview
+#   render  : ... --video <cam.mp4> --log <trial_log.npz> --alignment <camera_alignment.json> --render
+#
+# Fully offline: no DDS, no B2W/Z1 communication, no NatNet. Input = a camera
+# recording + the trial_log.npz written by deploy/b2wz1_wbc_uan_writing.py.
+# Every pixel/line width below is "at 1080p" and is scaled by output_height/1080.
+
+input:
+  video: null                # camera recording (CLI --video overrides)
+  trial_log: null            # trial_log.npz (CLI --log overrides)
+  alignment: null            # camera_alignment.json (CLI --alignment overrides)
+
+output:
+  directory: null            # null -> <trial_log dir>/overlay_<video stem>   (CLI --out)
+  final_video: final_writing_video.mp4
+  final_image: final_frame.png              # last frame of the clip, real image + overlay
+  final_overlay_image: final_overlay.png    # same instant, transparent RGBA overlay only
+  overlay_frames_dir: null   # e.g. "overlay_frames": RGBA PNG sequence, straight alpha (CLI --alpha-frames)
+  alpha_video: null          # e.g. "overlay_alpha.mov": ProRes 4444 with alpha (CLI --alpha-video)
+  preview_dir: preview
+  render_params: render_params.json         # effective sync + alignment + style actually used
+  timeline_csv: render_timeline.csv         # per output frame: video t, source frame, robot t, ink count
+  crf: 17                    # libx264 quality of final_video (lower = better)
+  preset: slow
+  keep_audio: false          # copy the camera audio track into final_video
+
+# ---------------------------------------------------------------------------
+# Time synchronisation
+#
+#     robot_time = video_time + time_offset_s + time_offset_adjust_s
+#
+#   robot_time : trial time of the log [s] = time.monotonic() - loop start, the
+#                clock of the measurement timestamps t_meas (NOT the writing
+#                progress tau, which slows down / pauses with the rate guard).
+#   video_time : presentation timestamp of a frame [s], relative to the first
+#                frame of the file (read from the container, VFR-safe).
+#   A POSITIVE offset means the camera started recording AFTER the RL loop.
+#
+# Source of time_offset_s, first match wins:
+#   CLI --time-offset > sync.time_offset_s > CLI --sync-event/--sync-video-time
+#   > sync.anchors > the alignment file. time_offset_adjust_s (CLI
+#   --time-offset-adjust) is always added on top, for frame-level nudging.
+# Events usable as anchors (print them with --inspect-log): rl_start, armed,
+# approach, write_start, first_ink, last_ink, write_end, done, hold.
+# ---------------------------------------------------------------------------
+sync:
+  time_offset_s: null
+  time_offset_adjust_s: 0.0
+  anchors: []                # e.g. [{event: approach, video_time_s: 21.47}, {event: write_end, video_time_s: 330.9}]
+
+# ---------------------------------------------------------------------------
+# Spatial alignment (fixed camera)
+#   affine     : pixel = A [u, v, 1]   (u, v) = logged writing-plane coordinates, >= 3 points
+#   homography : pixel ~ H [u, v, 1]   exact perspective map of the plane,        >= 4 points
+#   pnp        : full 3-D projection of W points, needs `intrinsics`,           >= 4 points
+# Correspondences = clicked image position of the EE tip <-> MEASURED tip of the
+# log at the same robot time (tip_act_M -> W). With `intrinsics` the planar
+# modes also undistort the clicks and re-distort the projection.
+# ---------------------------------------------------------------------------
+alignment:
+  # homography by default: a ~2.8 m text seen by a perspective camera is not
+  # affine. Synthetic fixed-camera test (8 clicks, 1.5 px noise), error vs ground
+  # truth over all ink points: affine 17 px median / 47 px max, homography
+  # 1.4 / 5.6 px, pnp 0.9 / 3.0 px. Use affine only for a short text / far camera.
+  mode: homography
+  coordinate_source: writing_plane   # planar modes use the plane basis stored in the log (plan_plane_*)
+  intrinsics: null           # {K: [[fx,0,cx],[0,fy,cy],[0,0,1]], dist: [k1,k2,p1,p2,k3], image_size: [w, h]}
+  tip_lookup_max_gap_s: 0.10 # a click is matched to the measured tip only if samples bracket it this tightly
+  max_frame_mismatch_m: 0.001  # alignment from another trial (different W) is re-fitted from its MoCap-frame points
+
+# ---------------------------------------------------------------------------
+# Clip (what part of the camera video becomes the presentation clip)
+#   start/end: an event name (see sync) or a number = video seconds.
+# The desired guide never appears before the writing world frame is anchored
+# (event `armed`), whatever the clip start.
+# ---------------------------------------------------------------------------
+clip:
+  start: armed
+  start_offset_s: 0.0
+  end: done                  # falls back to write_end, last_ink, end of log
+  final_hold_s: 3.0          # real recorded frames after `end`
+  freeze_final_frame: false  # true: if the recording ends early, repeat its last frame
+
+video:
+  fps: source                # source (= average source frame rate) or a number
+  output_height: null        # null = source height; else resize (alignment is rescaled)
+  crop: null                 # [x, y, w, h] in source pixels; alignment is shifted accordingly
+
+# ---------------------------------------------------------------------------
+# Appearance. `style` applies dotted-key overrides from `styles` on top.
+# ---------------------------------------------------------------------------
+style: neon                  # neon | academic   (CLI --style)
+
+desired:
+  visible: true
+  color_rgb: [120, 235, 255]
+  alpha: 0.16
+  line_width: 1.6            # px at 1080p
+  show_from: armed           # never earlier than `armed`
+  fade_in_s: 1.0
+
+actual:
+  visible: true
+  color_rgb: [255, 40, 180]  # magenta ink (inner glow uses it, the core is whitened by core_whiten)
+  core_whiten: 0.25
+  line_width: 4.0            # px at 1080p, sharp centre line
+  core_opacity: 1.0
+  glow_enabled: true
+  glow_intensity: 0.8
+  glow_inner_sigma: 4.0      # px at 1080p
+  glow_inner_opacity: 0.6
+  glow_outer_sigma: 14.0
+  glow_outer_opacity: 0.4
+  glow_outer_color_rgb: [255, 110, 210]
+  interp_max_gap_s: 0.25     # interpolate the growing tip only between ink samples of ONE segment this close in time
+  tip_marker: true           # glowing pen head on the measured tip while the pen is down
+  tip_marker_radius: 5.0
+  tip_marker_glow_sigma: 9.0
+  tip_marker_opacity: 0.9
+
+styles:
+  neon: {}
+  academic:
+    desired.alpha: 0.22
+    desired.line_width: 1.5
+    actual.core_whiten: 0.0
+    actual.line_width: 3.0
+    actual.glow_intensity: 0.35
+    actual.glow_inner_sigma: 2.5
+    actual.glow_outer_sigma: 8.0
+    actual.glow_outer_opacity: 0.25
+    actual.tip_marker: false
+
+calibration_gui:
+  display_max_width: 1600    # the window is downscaled to this width; clicks map back to full resolution
+  zoom: 4                    # magnifier factor around the mouse

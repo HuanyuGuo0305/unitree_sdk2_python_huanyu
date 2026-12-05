@@ -1,0 +1,521 @@
+# B2W + Z1 real-robot RL-WBC HANDWRITING (MoCap base feedback + MuJoCo digital twin).
+#
+#   python3 deploy/b2wz1_wbc_uan_writing.py <net> deploy/configs/b2wz1_wbc_uan_writing.yaml [--text Loco]
+#   python3 deploy/b2wz1_wbc_uan_writing.py --validate deploy/configs/b2wz1_wbc_uan_writing.yaml
+#
+# Everything from `policy_path` down to `z1_debug_print` is copied UNCHANGED
+# from deploy/configs/b2wz1_wbc_uan.yaml (Reference B: policy, 500/50 Hz timing,
+# joint order, gains, action scales, limits, startup, protection, Z1 SDK). The
+# only deliberate difference is max_duration_s (the full text writes for ~5 min);
+# it is listed in writing.safety.reference_b_overrides and --validate checks
+# that nothing else differs. UAN is simulation-only and is NOT deployed.
+#
+# The 9-D EE command and the base velocity command come from the `writing`
+# section (Reference A handwriting profile), not from ee_command_path, which is
+# kept because Reference B loads it and it is the policy's training command
+# table (used here as the workspace reference).
+
+policy_path: "exported_policies/b2wz1_wbc_uan_plb/policy_wbc_uan_3.onnx"
+
+# ----------------------------------------------------------------------
+# Timing / policy layout
+# ----------------------------------------------------------------------
+control_hz: 500.0
+policy_hz: 50.0
+max_duration_s: 900.0    # Reference B: 180.0 (READY time + ~5 min of writing)
+report_period_s: 1.0
+
+startup_hold_s: 1.0
+startup_blend_s: 2.0
+# Startup is staged: arm to default first (arm_default_transition_s),
+# then legs to default (move_to_default_s).
+arm_default_transition_s: 4.0
+move_to_default_s: 3.0
+z1_runtime_settle_s: 0.5
+
+history_length: 5
+obs_dim_per_step: 80
+obs_dim: 400
+action_dim: 22
+
+# Fallback base velocity command, used when the sticks are inside the
+# deadband or use_remote_base_command is false.
+base_command: [0.0, 0.0, 0.0]
+
+# Remote-driven base velocity: ly -> vx, -lx -> vy, -rx -> wz.
+use_remote_base_command: true
+command_scale: [0.6, 0.6, 0.6]
+command_deadband_lin: 0.2
+command_deadband_ang: 0.2
+
+# Policy-space leg order is the SAME order used by the working MuJoCo sim2sim:
+#   [FL_hip, FR_hip, RL_hip, RR_hip,
+#    FL_thigh, FR_thigh, RL_thigh, RR_thigh,
+#    FL_calf, FR_calf, RL_calf, RR_calf]
+default_leg_pos_policy:
+  [0.10, -0.10, 0.10, -0.10,
+   0.80,  0.80, 1.00,  1.00,
+  -1.50, -1.50, -1.50, -1.50]
+
+# Z1 joint order: [joint1, joint2, joint3, joint4, joint5, joint6]
+default_arm_pos: [0.0, 1.48, -1.0, -0.54, 0.0, 1.57]
+default_gripper_pos: 0.0
+gripper_hold_q: 0.0
+
+leg_action_scale: 0.25
+arm_action_scale: [0.10, 0.10, 0.10, 0.10, 0.10, 0.10]
+wheel_action_scale: 4.0
+
+# Live Z1 SDK hard range.
+arm_q_lower: [-2.6180, 0.0, -2.8856, -1.5184, -1.3439, -2.7925]
+arm_q_upper: [ 2.6180, 2.8798, 0.0,  1.5184,  1.3439,  2.7925]
+
+# ----------------------------------------------------------------------
+# Damping protection (same semantics as b2wz1_hl_retrieval_abs_uan_mocap).
+#
+# Entered when SELECT is pressed while the RL policy is running. B2W goes
+# kp=0 / high kd; the Z1 is commanded to its current position with high kd
+# and is NEVER forced out of PASSIVE. The policy never resumes; Ctrl-C quits.
+# (A during the run still kills the policy with the 0.5 s safe hold.)
+# ----------------------------------------------------------------------
+damping_kd_b2w: 150.0
+damping_kd_wheel: 10.0
+damping_kp_z1: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+damping_kd_z1: [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0]
+damping_print_period: 100
+
+# Operator-triggered leg recovery inside protection: press A (after releasing
+# it) to fold the 12 leg joints down to the target pose (policy leg order,
+# same as default_leg_pos_policy). The arm is not moved.
+damping_leg_recovery_enabled: true
+damping_recover_leg_duration_s: 4.0
+damping_recover_leg_tolerance_rad: 0.15
+damping_recover_leg_target: [
+   0.1,  -0.1,   0.1,  -0.1,
+   1.57,  1.57,  1.57,  1.57,
+  -2.65, -2.65, -2.65, -2.65
+]
+
+# ----------------------------------------------------------------------
+# B2W low-level DDS
+# ----------------------------------------------------------------------
+b2w:
+  # Fallback only: the first CLI positional (net) overrides this.
+  network_interface: "enxa0cec819e15f"
+  lowcmd_topic: "rt/lowcmd"
+  lowstate_topic: "rt/lowstate"
+  state_timeout_s: 5.0
+  release_motion_service: true
+
+  # SDK motor order is assumed to be:
+  #   0..2 FR, 3..5 FL, 6..8 RR, 9..11 RL,
+  #   12 FR wheel, 13 FL wheel, 14 RR wheel, 15 RL wheel.
+  #
+  # These mappings convert SDK order -> the policy order used above.
+  # Verify once against your existing B2W sim2real motor mapping before enabling motors.
+  policy_leg_motor_indices: [3, 0, 9, 6, 4, 1, 10, 7, 5, 2, 11, 8]
+  policy_wheel_motor_indices: [13, 12, 15, 14]
+
+  # Training-aligned B2W gains in policy leg order.
+  leg_kp:
+    [200.0, 200.0, 200.0, 200.0,
+     200.0, 200.0, 200.0, 200.0,
+     300.0, 300.0, 300.0, 300.0]
+  leg_kd:
+    [8.0, 8.0, 8.0, 8.0,
+     8.0, 8.0, 8.0, 8.0,
+     12.0, 12.0, 12.0, 12.0]
+
+  # Stiffer than the RL gains, used for the startup ramp, the operator-hold
+  # gates, and the safe hold on exit. Matches kps_pd/kds_pd in
+  # b2wz1_locomanipulation_plb.yaml.
+  leg_kp_startup:
+    [500.0, 500.0, 500.0, 500.0,
+     500.0, 500.0, 500.0, 500.0,
+     500.0, 500.0, 500.0, 500.0]
+  leg_kd_startup:
+    [10.0, 10.0, 10.0, 10.0,
+     10.0, 10.0, 10.0, 10.0,
+     10.0, 10.0, 10.0, 10.0]
+
+  wheel_kd: [10.0, 10.0, 10.0, 10.0]
+  wheel_velocity_limits: [50.0, 50.0, 50.0, 50.0]
+
+# ----------------------------------------------------------------------
+# EE command keys (Reference B). The writing script does NOT use the random
+# sampler; ee_command_path is the training command table (workspace check),
+# ee_ground_z the PLB z in W (= the calibrated floor), ee_kp_dx/dz the keypoints.
+# ----------------------------------------------------------------------
+ee_command_path: "utils/dataset/keypoints_plb_pickup.npy"
+ee_command_seed: 0
+ee_cycle_duration_s: 8.0
+ee_ground_z: 0.0
+ee_kp_dx: 0.30
+ee_kp_dz: 0.30
+
+# ----------------------------------------------------------------------
+# Z1 SDK / adapter
+# ----------------------------------------------------------------------
+z1_sdk_lib: "/home/huanyuguo/Workspace_huanyu/z1_sdk_huanyu/lib"
+z1_has_gripper: true
+z1_fk_ee_index: 5
+
+# Native Z1 lowcmd send period.
+control_dt: 0.002
+z1_control_dt: 0.002
+
+# B2W-mounted arm transform used by the existing Z1 adapter stack.
+arm_base_offset_pos: [0.19, 0.0, 0.1027]
+arm_base_offset_rpy: [0.0, 0.0, 0.0]
+z1_fk_to_policy_ee_pos: [0.051, 0.0, 0.0]
+z1_fk_to_policy_ee_rpy: [0.0, 0.0, 0.0]
+
+# Adapter default pose must match the WBC policy default arm pose.
+# Keep this identical to default_arm_pos above.
+# Some adapter versions read this exact key.
+# (Do not use the UAN data-collection home pose here.)
+# 
+# YAML aliases are intentionally avoided for compatibility.
+# 
+# joint1..joint6
+#
+# NOTE: the script itself uses default_arm_pos for the WBC.
+#
+# Adapter fields:
+#
+# default_arm_pos is already defined above.
+#
+# Gripper:
+#
+# default_gripper_pos is already defined above.
+
+# Slow supervised startup gains used only for move-to-default.
+arm_kps_startup: [20.0, 30.0, 30.0, 20.0, 15.0, 10.0]
+arm_kds_startup: [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0]
+
+# ----------------------------------------------------------------------
+# CRITICAL: Z1 runtime firmware gains aligned with WBC-UAN training.
+#
+# Unitree Z1 protocol:
+#   Kp_effective = kp_fw * 25.6
+#   Kd_effective = kd_fw * 0.0128
+#
+# Therefore:
+#   [2.5, 4.5, 2.5, ...] * 25.6
+#       = [64, 115.2, 64, 64, 64, 64]
+#   [234.375, 312.5, 234.375, ...] * 0.0128
+#       = [3, 4, 3, 3, 3, 3]
+# ----------------------------------------------------------------------
+arm_kps_runtime: [2.5, 4.5, 2.5, 2.5, 2.5, 2.5]
+arm_kds_runtime: [234.375, 312.5, 234.375, 234.375, 234.375, 234.375]
+
+z1_kp_protocol_scale: 25.6
+z1_kd_protocol_scale: 0.0128
+
+# Training-space nominal PD; script audits the scaled SDK gains against these.
+arm_kp_training: [64.0, 115.2, 64.0, 64.0, 64.0, 64.0]
+arm_kd_training: [3.0, 4.0, 3.0, 3.0, 3.0, 3.0]
+
+# Real arm uses firmware position-PD; no UAN and no Python residual torque.
+z1_arm_runtime_mode: "position_pd"
+
+# Gripper is not part of the WBC action; hold it at gripper_hold_q.
+z1_gripper_kp: 20.0
+z1_gripper_kd: 2000.0
+z1_gripper_runtime_mode: "dcmotor"
+z1_gripper_q_offset: 0.02367
+z1_gripper_dcmotor_kp: 76.8
+z1_gripper_dcmotor_kd: 4.0
+z1_gripper_dcmotor_effort_limit: 30.0
+z1_gripper_dcmotor_saturation_effort: 30.0
+z1_gripper_dcmotor_velocity_limit: 2.0
+
+# Kept for adapter compatibility even though arm runtime mode is position_pd.
+z1_arm_dcmotor_kp: [64.0, 115.2, 64.0, 64.0, 64.0, 64.0]
+z1_arm_dcmotor_kd: [3.0, 4.0, 3.0, 3.0, 3.0, 3.0]
+z1_arm_dcmotor_effort_limit: [30.0, 60.0, 30.0, 30.0, 30.0, 30.0]
+
+z1_debug_print: false
+
+
+# ======================================================================
+# MoCap (OptiTrack / NatNet) -- Reference C conventions and values.
+# Each key here is `mocap_<key>` in deploy/configs/b2wz1_hl_retrieval_abs_uan_mocap.yaml.
+# ======================================================================
+mocap:
+  local_ip: "192.168.0.17"
+  server_ip: "192.168.0.118"
+  join_multicast: true
+  multicast_group: "239.255.42.99"
+  data_port: 1511
+  command_port: 1510
+  up_axis: "auto"              # NatNet client converts to a Z-up world M
+  timeout_s: 10.0
+  body_name: "B2"              # Motive rigid body on the robot (name first, id fallback)
+  body_id: 9
+  # T_RB, Motive rigid body -> base_link. Reference C's validated setting: the
+  # B2 asset frame was aligned with base_link inside Motive (identity offset).
+  # Alternatively point root_offset_path at deploy/b2w_mocap_root_calibration.py
+  # output. With neither, the script refuses to run (identity is never assumed).
+  root_frame_is_base_link: true
+  root_offset_path: null
+  ground_z: 0.0                # calibrated floor height in M (Reference C ground_z)
+
+  # --- freshness / time alignment (writing deployment) ---
+  control_max_age_s: 0.05      # newest pose older than this = MoCap fault (writing stops)
+  buffer_len: 256              # timestamped pose buffer (every frame; polled at 500 Hz)
+  max_interp_gap_s: 0.06       # never interpolate across a longer gap between samples
+  max_hold_s: 0.012            # newest sample may be held this long; never extrapolated
+  max_defer_s: 0.06            # wait for a bracketing sample this long, else no ink
+  timestamp_offset_s: 0.0      # Motive system latency to subtract from receive times (unmeasured)
+  jump_speed_mps: 1.5          # |dp| > speed*dt + tol between samples = discontinuity
+  jump_tol_m: 0.02
+  jump_rate_rps: 4.0           # |dtheta| > rate*dt + tol = discontinuity
+  jump_tol_deg: 3.0
+  jump_hold_s: 1.0             # a discontinuity keeps the body invalid this long
+
+# ======================================================================
+# Handwriting task (Reference A profile, re-anchored to W)
+#
+# W = initial projected base frame, fixed when the operator arms (START #1).
+# plane.origin_world is expressed in W: x null = anchored so the base starts
+# on its progress reference; y = -0.15 m (text 15 cm to the robot's right, as
+# in sim where the robot starts at the sim origin); z = baseline height above
+# the floor (+ vertical_offset_m).
+# ======================================================================
+writing:
+  reference_a_script: "../unitree_mujoco/simulate_python/deploy_mujoco/b2wz1_wbc_uan_writing.py"
+  reference_a_config: "../unitree_mujoco/simulate_python/configs/b2wz1_wbc_uan_writing.yaml"
+
+  # Same profiles as Reference A; lower_writing is the current optimised one.
+  profile: "lower_writing"
+  profiles:
+    v1:
+      letter_height: 0.22
+      width_scale: 1.0
+      x_height_ratio: 0.5
+      descender_ratio: 0.45
+      plane.origin_world: [null, -0.15, 0.86]
+      vertical_offset_m: 0.0
+      writing_speed: 0.06
+      stroke_transition_duration: 0.8
+      stroke_settle_duration: 0.3
+      initial_settle_duration: 0.6
+      glyph_variants: "legacy"
+    baseline:
+      vertical_offset_m: 0.0
+    lower_writing:
+      vertical_offset_m: -0.20
+    lower_dynamic:
+      vertical_offset_m: -0.20
+      writing_speed: 0.09
+
+  # First hardware trials: "Loco" (~61 s, ~0.65 m of travel). Then --text full.
+  text: "Loco"
+  presets:
+    short: "Loco"
+    full: "Loco-Manipulation"
+
+  # --- glyph geometry (Reference A, unchanged) ---
+  letter_height: 0.43
+  width_scale: 0.67
+  x_height_ratio: 0.60
+  descender_ratio: 0.50
+  letter_spacing: 0.02
+  word_spacing: 0.10
+  slant_deg: 10.0
+
+  # --- curve generation / timing (Reference A, unchanged) ---
+  spline_alpha: 0.5
+  resample_ds: 0.001
+  stroke_smoothing: 0.003
+  writing_speed: 0.06
+  max_lateral_accel: 0.5
+  max_tangential_accel: 0.4
+  dot_policy: "per_letter"
+  glyph_variants: "auto"
+
+  # --- pen up / stroke transitions (Reference A, unchanged) ---
+  pen_lift_distance: 0.03
+  stroke_transition_duration: 0.6
+  transition_max_speed: 0.20
+  stroke_settle_duration: 0.15
+  initial_settle_duration: 2.0
+
+  # --- placement (in W) ---
+  vertical_offset_m: 0.0
+  plane:
+    origin_world: [null, -0.15, 0.80]
+    yaw_deg: 0.0
+
+  # --- EE orientation and virtual tool tip (Reference A, unchanged) ---
+  ee:
+    orientation_rpy_deg: [90.0, 0.0, 0.0]
+    tool_tip_offset: [0.135, 0.0, -0.0125]   # gripperStator frame, finger-pad centre (not a contact)
+
+  # --- command-level compensation ---
+  # Tuned in MuJoCo against the sim WBC bias; OFF until validated on hardware.
+  # Sim2sim with the deployed policy (policy_wbc_uan_3 == sim policy_wbc_uan_pickup),
+  # "Loco": OFF -> constant tip offset ~[-12, +6, -2] cm, offset-removed shape
+  # error 2.2 cm; ON (gain 0.5, preview 0.35) -> 0.9 cm. The integrator uses the
+  # MoCap+FK measured tip, so enabling it on hardware is a feedback correction.
+  command_correction:
+    enabled: false
+    integral_gain: 0.5
+    max_offset: 0.10
+    approach_start_fraction: 0.8
+    command_preview_s: 0.0       # sim value 0.35 (no measurable effect in sim2sim)
+
+  # --- phases (operator-gated READY/ARMED replace the sim STABILIZE timer) ---
+  phases:
+    approach_duration_s: 2.5
+    completion_stop_ramp_s: 1.5
+    completion_retract_s: 2.0
+
+  # --- locomotion synchronisation (MoCap feedback on the measured base) ---
+  locomotion:
+    enable_locomotion: true
+    sync_mode: "progress"
+    forward_velocity: 0.06
+    max_forward_velocity: 0.15     # sim 0.30; plan needs <= ~0.1 m/s
+    # Lower bound of the progress feedback. Negative = the feedback may brake.
+    # Sim2sim with the deployed policy: 0.0 lets the WBC creep run away (1.9 m
+    # instead of 0.65 m for "Loco"); -0.15 holds the reference. Conservative:
+    min_forward_velocity: -0.10
+    max_command_accel: 0.30
+    base_heading_target_deg: null  # null -> writing direction (+X of W)
+    heading_stiffness: 0.5
+    max_yaw_rate: 0.30
+    progress_gain: 1.0
+    progress_window_s: 3.0
+    nominal_ee_forward_offset: 0.55
+    lateral_correction_gain: 0.5
+    max_lateral_velocity: 0.10
+    rate_filter_s: 0.3
+
+  # --- workspace (checked at arming and live) ---
+  workspace:
+    # Training command table of the deployed WBC (= Reference B ee_command_path).
+    reference_keypoints_path: "utils/dataset/keypoints_plb_pickup.npy"
+    box_percentiles: [0.5, 99.5]
+    max_nn_distance: "auto"
+    max_nn_percentile: 99.5
+    ee_forward_soft_max: 0.72      # writing slows above this EE PLB x
+    ee_forward_hard_max: 0.82      # writing pauses at this EE PLB x
+    ee_forward_soft_min: 0.40
+    ee_forward_hard_min: 0.30      # hardware: below this the task goes to HOLD
+    lookahead_s: 0.5
+
+  # --- hardware safety (all checked; any violation -> HOLD or protection) ---
+  safety:
+    fault_action: "hold"           # hold: freeze EE cmd + zero base cmd | protect: Reference B damping
+    min_base_height_m: 0.35        # sim2sim writing: 0.43-0.58 m
+    max_base_height_m: 0.75
+    nominal_base_height_m: 0.55    # offline preflight only
+    max_base_tilt_deg: 20.0
+    max_tilt_mismatch_deg: 3.0     # MoCap vs IMU tilt (root offset / mis-identification)
+    max_heading_error_deg: 20.0
+    max_travel_m: 3.5              # full text plans ~2.8 m; the capture volume must cover it
+    max_task_duration_s: 360.0     # full text plans ~304 s
+    min_tip_height_m: 0.30
+    max_tip_height_m: 1.30
+    gripper_radius_m: 0.08
+    min_ground_clearance_m: 0.15
+    require_fk_cross_check: true   # Z1 SDK FK vs MuJoCo twin at startup (<= 2 mm)
+    reference_b_overrides: [max_duration_s]
+
+  # --- operator arming ---
+  arming:
+    min_ready_s: 2.0               # after startup hold + blend
+    stationary_window_s: 0.5
+    max_speed_mps: 0.03
+    max_yaw_rate_dps: 3.0
+    disarm_move_m: 0.05            # ARMED auto-disarms if the base moves this far from W origin
+    disarm_yaw_deg: 3.0
+
+  logging:
+    output_dir: "deploy/logs/writing"
+
+# ======================================================================
+# Live MuJoCo digital twin (separate process; read-only; mj_forward only)
+# ======================================================================
+visualizer:
+  enabled: true
+  # Robot PC path (as in Reference C); the fallback is this dev PC's checkout.
+  xml_path: "/home/huanyuguo/Workspace_huanyu/unitree_mujoco_huanyu/unitree_robots/b2wz1/b2wz1.xml"
+  xml_path_fallbacks:
+    - "../unitree_mujoco/unitree_robots/b2wz1/b2wz1.xml"
+  fps: 25.0
+  queue_size: 8
+  keep_open_on_exit: true        # keep the finished writing on screen until the window is closed
+  show_floor: true
+  floor_half_extent: 6.0
+  show_light: true
+  show_world_origin: false       # MoCap origin triad (Reference C)
+  show_root_frame: false         # measured base_link triad (Reference C)
+
+  style: "debug"                 # debug | presentation (--style)
+  shadows: true
+  show_plane: true
+  plane_rgba: [0.85, 0.95, 1.0, 0.06]
+  show_guides: true
+  guide_rgba: [0.6, 0.8, 0.9, 0.25]
+  show_target_path: true         # desired path, cyan
+  target_path_rgba: [0.55, 0.9, 1.0, 0.35]
+  target_path_radius: 0.0025
+  target_path_spacing: 0.008
+  show_actual_path: true         # measured ink, magenta
+  ink_rgba: [1.0, 0.08, 0.68, 1.0]
+  ink_radius: 0.0055
+  ink_emission: 0.6
+  ink_min_spacing: 0.004
+  ink_max_step_m: 0.05           # a longer step between ink samples breaks the stroke
+  transient_geom_reserve: 64
+  show_target_marker: true
+  show_error_line: true
+  target_pen_down_rgba: [0.2, 1.0, 0.4, 0.9]
+  target_pen_up_rgba: [0.7, 0.7, 0.7, 0.7]
+  show_actual_marker: true
+  actual_marker_rgba: [1.0, 0.3, 0.85, 1.0]
+  actual_marker_pen_up_rgba: [1.0, 0.3, 0.85, 1.0]
+  actual_marker_radius: 0.0112
+  actual_marker_emission: 0.8
+  marker_radius: 0.014
+  show_ee_frames: true           # red = commanded EE keypoints, blue = measured
+  show_mocap_health: true        # green/red sphere above the robot
+  show_w_frame: true             # W triad at the arming pose
+  styles:
+    presentation:
+      show_plane: false
+      show_guides: false
+      target_path_rgba: [0.35, 0.85, 1.0, 0.6]
+      target_path_radius: 0.003
+      show_target_marker: false
+      show_error_line: false
+      show_ee_frames: false
+      show_mocap_health: false
+      show_w_frame: false
+      ink_radius: 0.0075
+      ink_emission: 0.85
+      actual_marker_rgba: [1.0, 0.55, 0.9, 1.0]
+      actual_marker_pen_up_rgba: [1.0, 0.55, 0.9, 0.35]
+      actual_marker_radius: 0.012
+      actual_marker_emission: 1.0
+      shadows: false
+    debug: {}
+  camera:
+    mode: "follow"               # follow | final | free
+    azimuth: 90.0                # relative to the writing direction: reader's side
+    elevation: -6.0
+    distance: "auto"
+    vertical_fill: 1.3
+    look_z: "auto"
+    z_window: "auto"
+    top_margin: 0.10
+    ground_margin: 0.0
+    follow_lead: 0.3
+    follow_tau_s: 2.0
+    final_shot: true
+    final_transition_tau_s: 1.2
+    final_margin: 0.15
+    final_distance_scale: 1.0
